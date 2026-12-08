@@ -2146,6 +2146,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # supervisor can't hammer the process. max_starts <= 0 disables. Env escape hatches:
         # HERMES_GATEWAY_MAX_STARTS / HERMES_GATEWAY_START_WINDOW_S.
         "respawn_storm": {"max_starts": 5, "window_seconds": 120},
+        # Boot crash-loop circuit breaker. Unlike respawn_storm, which only
+        # sleeps, this one STOPS respawning: N consecutive identical boot exceptions write
+        # <HERMES_HOME>/boot_failure.json, file one cron-incident row, and exit 79 so the
+        # supervisor parks. cooldown_seconds is the hourly self-heal probe. max_identical_failures=0
+        # disables. Env escape hatch: HERMES_GATEWAY_BOOT_BREAKER_N.
+        "boot_circuit_breaker": {"max_identical_failures": 5,
+                                 "backoff_seconds": [5, 30, 120],
+                                 "cooldown_seconds": 3600,
+                                 "park_seconds": 120,
+                                 "enabled": True},
         # Prefix user messages IN THE MODEL'S CONTEXT with a timestamp (e.g. "[Tue 2026-04-28
         # 13:40:53 CEST]") for temporal awareness. Persisted transcripts stay clean (timestamp is
         # message metadata regardless), so enabling later surfaces past send-times too.

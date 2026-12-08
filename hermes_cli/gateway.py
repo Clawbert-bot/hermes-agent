@@ -37,6 +37,7 @@ from agent.deadline import poll_until
 from gateway.restart import (
     DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
     EXTERNAL_GATEWAY_SUPERVISOR_ENV,
+    GATEWAY_BOOT_BREAKER_EXIT_CODE,
     GATEWAY_FATAL_CONFIG_EXIT_CODE,
     GATEWAY_SERVICE_RESTART_EXIT_CODE,
     is_gateway_supervisor_process,
@@ -3119,7 +3120,7 @@ Environment="HERMES_SUPERVISED_CHILD=1"
 RestartSec=5
 RestartForceExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}
 SuccessExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}
-RestartPreventExitStatus={GATEWAY_FATAL_CONFIG_EXIT_CODE}
+RestartPreventExitStatus={GATEWAY_FATAL_CONFIG_EXIT_CODE},{GATEWAY_BOOT_BREAKER_EXIT_CODE}
 KillMode=mixed
 KillSignal=SIGTERM
 ExecReload=/bin/kill -USR1 $MAINPID
@@ -4346,12 +4347,68 @@ def _make_exit_diag():
                 "ts": _dt.now(UTC).isoformat(), "tag": tag, "pid": os.getpid(),
                 "python": sys.version.split()[0], "platform": sys.platform, **extra,
             }
-            with open(log_dir / "gateway-exit-diag.log", "a", encoding="utf-8") as f:
-                f.write(json.dumps(line, default=str) + "\n")
+            from gateway.boot_circuit_breaker import record_exit_diag as _record_exit_diag
+            _record_exit_diag(line, diag_path=log_dir / "gateway-exit-diag.log")
         except Exception:
             pass  # never let the diagnostic itself crash the gateway
 
     return _exit_diag
+
+
+def _boot_breaker_gate(exit_diag) -> dict:
+    """Refuse to re-boot a gateway that has died N times with the SAME exception.
+
+    Returns the breaker verdict. ``halt`` means the caller must exit
+    ``GATEWAY_BOOT_BREAKER_EXIT_CODE`` (79) so s6/systemd parks the service instead of
+    respawning it every ~11 s. ``backoff`` sleeps the ladder (5s -> 30s -> 120s cap) before
+    booting, which is the app-level floor for supervisors that have no restart floor of their
+    own. Never raises: a breaker that cannot write its state must not become the boot failure.
+    """
+    try:
+        from gateway.boot_circuit_breaker import gate as _gate
+
+        verdict = _gate()
+    except Exception as exc:
+        logger.debug("boot circuit breaker unavailable: %s", exc)
+        return {"action": "run", "delay_s": 0.0, "consecutive": 0, "reason": "breaker unavailable"}
+    if verdict["action"] == "backoff" and verdict["delay_s"] > 0:
+        logger.warning(
+            "boot circuit breaker: %d identical boot failure(s) -- backing off %.0fs "
+            "before respawning (fingerprint %s)",
+            verdict["consecutive"], verdict["delay_s"], verdict.get("fingerprint", "-"),
+        )
+        exit_diag("gateway.boot_breaker.backoff", consecutive=verdict["consecutive"],
+                  delay_s=verdict["delay_s"])
+        time.sleep(verdict["delay_s"])
+    elif verdict["action"] == "halt":
+        logger.critical(
+            "boot circuit breaker TRIPPED: %d consecutive identical boot failures. "
+            "Refusing to boot again (park %.0fs, exit %d) -- see boot_failure.json and the "
+            "cron incident row instead of a respawn loop.",
+            verdict["consecutive"], verdict["delay_s"], GATEWAY_BOOT_BREAKER_EXIT_CODE,
+        )
+        exit_diag("gateway.boot_breaker.halt", consecutive=verdict["consecutive"],
+                  park_s=verdict["delay_s"])
+        time.sleep(verdict["delay_s"])
+    return verdict
+
+
+def _boot_patch_integrity_report() -> dict:
+    """WARN (and file one incident) when the code this process imports
+    diverges from the canonical $HERMES_PATCH_DIR/<task>/patched snapshot."""
+    try:
+        from gateway.boot_circuit_breaker import boot_patch_integrity_check
+
+        report = boot_patch_integrity_check()
+        if report.get("mismatch") or report.get("dormant"):
+            logger.warning(
+                "patch integrity: %d MISMATCH / %d DORMANT patch task(s) at boot",
+                len(report.get("mismatch", [])), len(report.get("dormant", [])),
+            )
+        return report
+    except Exception as exc:
+        logger.debug("patch integrity check unavailable: %s", exc)
+        return {"error": str(exc)}
 
 
 def _respawn_storm_backoff() -> None:
@@ -4465,13 +4522,20 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
     )
     _atexit.register(lambda: _exit_diag("atexit.hook", sys_exc=repr(sys.exc_info())))
 
-    _respawn_storm_backoff()
-
     def _hard_exit_after_gateway_teardown(code: int) -> None:
         # Mirror gateway.run.main()'s wedge-proof exit: bypass Python finalization so non-daemon
         # threads (in-flight cron jobs) can't delay a /restart by minutes.
         from gateway.run import _exit_after_graceful_shutdown
         _exit_after_graceful_shutdown(code)
+
+    # gate this boot against the recorded boot-failure chain, and warn when the
+    # running code diverges from the canonical patched snapshot.
+    _breaker_verdict = _boot_breaker_gate(_exit_diag)
+    if _breaker_verdict.get("action") == "halt":
+        _hard_exit_after_gateway_teardown(GATEWAY_BOOT_BREAKER_EXIT_CODE)
+    _boot_patch_integrity_report()
+
+    _respawn_storm_backoff()
 
     success = False
     try:
@@ -4490,11 +4554,39 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
     except BaseException as e:
         # Everything else (CancelledError, exotic BaseExceptions): log the cause, then re-raise.
         _exit_diag("asyncio.run.exception", exc_type=type(e).__name__, exc_repr=repr(e), traceback=_traceback.format_exc())
+        # count consecutive identical boot exceptions. Once the breaker trips, exit 79
+        # instead of re-raising: the supervisor parks on 79 and the same exception can no longer
+        # respawn every ~11 s (the 1,372-loop incident).
+        try:
+            from gateway.boot_circuit_breaker import record_boot_failure
+
+            _breaker_verdict = record_boot_failure(e, source="asyncio.run")
+            if _breaker_verdict.get("tripped"):
+                _exit_diag("gateway.boot_breaker.tripped",
+                           consecutive=_breaker_verdict["consecutive"],
+                           fingerprint=_breaker_verdict["fingerprint"])
+                logger.critical(
+                    "Boot circuit breaker tripped: %d consecutive identical boot failures "
+                    "(%s at %s). Parking the gateway (exit %d) instead of respawn-looping; "
+                    "see boot_failure.json and the cron incident row.",
+                    _breaker_verdict["consecutive"], _breaker_verdict["exception_type"],
+                    _breaker_verdict["module_line"], GATEWAY_BOOT_BREAKER_EXIT_CODE,
+                )
+                _hard_exit_after_gateway_teardown(GATEWAY_BOOT_BREAKER_EXIT_CODE)
+        except Exception as _breaker_exc:
+            logger.debug("boot circuit breaker could not record the failure: %s", _breaker_exc)
         raise
     if not success:
         _exit_diag("gateway.exit_nonzero")
         _hard_exit_after_gateway_teardown(1)
     _exit_diag("gateway.exit_clean")
+    # a boot that reached a clean exit proves the boot path works -- reset the chain.
+    try:
+        from gateway.boot_circuit_breaker import clear_boot_breaker
+
+        clear_boot_breaker("clean gateway boot")
+    except Exception:
+        pass
     _hard_exit_after_gateway_teardown(0)
 
 
@@ -5130,6 +5222,14 @@ def _print_unfolded_gateway_note(owner) -> None:
 
 
 def _cmd_start(args):
+    # an explicit operator start/restart means "try again" — clear the boot breaker
+    # so a tripped chain does not park the service for the whole cooldown.
+    try:
+        from gateway.boot_circuit_breaker import clear_boot_breaker
+
+        clear_boot_breaker("operator start")
+    except Exception:
+        pass
     from hermes_cli.gateway_profile_lifecycle import (
         clear_host_for_all_start, host_needs_start, host_scope_for_all_verb, profile_lifecycle)
     if profile_lifecycle("start", args):
@@ -5296,6 +5396,13 @@ def _restart_all_as_host(owner, system: bool, detach: bool = False, owe_online_n
 
 def _cmd_restart(args):
     _refuse_from_inside_gateway("restart", "restart loops")
+    # operator-initiated restart clears the boot breaker (see _cmd_start).
+    try:
+        from gateway.boot_circuit_breaker import clear_boot_breaker
+
+        clear_boot_breaker("operator restart")
+    except Exception:
+        pass
     from hermes_cli.gateway_profile_lifecycle import profile_lifecycle
     if profile_lifecycle("restart", args):
         return

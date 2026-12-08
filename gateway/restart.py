@@ -20,6 +20,9 @@ GATEWAY_SERVICE_RESTART_EXIT_CODE = 75
 # the s6 finish script maps it to exit 125 so the supervisor stops restarting.
 # See #51228. GATEWAY_FATAL_CONFIG_EXIT_CODE (78) lives in hermes_constants, imported above,
 # so a launch whose dependencies cannot load yet can park its supervisor with it too.
+# EX_CONFIG-adjacent (79): the boot circuit breaker tripped — the identical boot exception
+# raised N times in a row. Same supervisor semantics: park, do not respawn.
+GATEWAY_BOOT_BREAKER_EXIT_CODE = 79
 
 
 def map_fatal_config_exit_for_launchd(returncode: int) -> int:
@@ -32,7 +35,7 @@ def map_fatal_config_exit_for_launchd(returncode: int) -> int:
     failures pass through so KeepAlive still relaunches them. Negative ``wait()``
     codes (signals) are left to the caller.
     """
-    if returncode == GATEWAY_FATAL_CONFIG_EXIT_CODE:
+    if returncode in (GATEWAY_FATAL_CONFIG_EXIT_CODE, GATEWAY_BOOT_BREAKER_EXIT_CODE):
         return 0
     return returncode
 

@@ -544,33 +544,33 @@ class S6ServiceManager:
 
     @staticmethod
     def _render_finish_script() -> str:
-        """Finish script: exit 78 (EX_CONFIG, fatal config) and clean exit 0 (intentional stop —
-        restarting would turn every normal exit into a reconnect storm) both map to 125 so s6 stops
-        restarting; only other non-zero exits let s6 restart normally.
+        """Finish script: fatal config (78), a tripped boot circuit breaker (79) and a clean
+        intentional stop (0) all map to 125 so s6 stops restarting; any other non-zero exit lets
+        s6 restart normally. See #51228, #76435.
 
-        When the gateway exits with EX_CONFIG (78) — a fatal configuration error such as a token collision
-        or no messaging platforms — we tell s6-supervise to stop restarting by exiting 125 (permanent
-        failure). A clean exit 0 is an intentional stop, not a crash: restarting after it turns any normal
-        gateway exit into a reconnect loop (the ashriel-discord storm in #76435 — 1,000+ connections and a
-        provider token reset). See #51228, #76435.
+        Without the 79 arm a broken boot path respawns forever: the 2026-11-24 gateway crashed
+        1,372 times in 17 hours on the identical boot exception.
         """
-        from gateway.restart import GATEWAY_FATAL_CONFIG_EXIT_CODE
-        code = GATEWAY_FATAL_CONFIG_EXIT_CODE
-        return (
-            "#!/command/with-contenv sh\n"
-            "# shellcheck shell=sh\n"
-            "# $1 = exit code from the run script.\n"
-            f"# Exit {code} (EX_CONFIG) = fatal config error — don't restart.\n"
-            "# Exit 0 (clean stop) = intentional stop — don't restart.\n"
-            f'if [ "$1" = "{code}" ]; then\n'
-            "  exit 125\n"
-            "fi\n"
-            'if [ "$1" = "0" ]; then\n'
-            "  exit 125\n"
-            "fi\n"
-            "exit 0\n"
-        )
-
+        from gateway.restart import GATEWAY_FATAL_CONFIG_EXIT_CODE, GATEWAY_BOOT_BREAKER_EXIT_CODE
+        codes = (GATEWAY_FATAL_CONFIG_EXIT_CODE, GATEWAY_BOOT_BREAKER_EXIT_CODE)
+        lines = [
+            "#!/command/with-contenv sh",
+            "# shellcheck shell=sh",
+            "# $1 = exit code from the run script.",
+            f"# Exit {codes[0]} (EX_CONFIG) = fatal config error - do not restart.",
+            f"# Exit {codes[1]} (boot breaker) = identical boot exception N times - do not restart.",
+            "# Exit 0 (clean stop) = intentional stop - do not restart.",
+        ]
+        for code in codes:
+            lines.append(f'if [ "$1" = "{code}" ]; then')
+            lines.append("  exit 125")
+            lines.append("fi")
+        lines.append('if [ "$1" = "0" ]; then')
+        lines.append("  exit 125")
+        lines.append("fi")
+        lines.append("exit 0")
+        return "\n".join(lines) + "\n"
+    
     @staticmethod
     def _render_log_run(profile: str) -> str:
         """log/run script. s6-log directives apply per line in order; ``T`` (timestamp) is
